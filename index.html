@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pullcheck</title>
+<meta name="description" content="See how far measured AFR is from target across a pull, from UpRev logs.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div><h1>Pullcheck</h1><p>Measured vs. target AFR from UpRev logs. Files stay in your browser.</p></div>
+  <div class="actions">
+    <label class="button primary">Add logs<input id="files" type="file" accept=".csv" multiple></label>
+    <button id="clear">Clear</button>
+  </div>
+</header>
+<main>
+  <pre id="errors" role="alert"></pre>
+  <section id="empty">
+    <h2>Drop UpRev CSV logs here</h2>
+    <p>Pullcheck finds each full-throttle pull and shows where it runs rich or lean.</p>
+    <button id="sample">Try a sample pull</button>
+  </section>
+  <div id="results" hidden>
+    <div class="controls">
+      <label>Data <select id="source"><option value="wot">Full-throttle pulls</option><option value="cruise">Closed-loop cruise</option></select></label>
+      <label>Plot against <select id="axis"><option value="rpm">RPM</option><option value="maf">MAF voltage</option></select></label>
+      <label>Units <select id="unit"><option value="afr">AFR (gasoline scale)</option><option value="lambda">Lambda</option></select></label>
+      <label>Wideband delay <select id="lag"><option value="0">0 ms</option><option value="60" selected>60 ms</option><option value="120">120 ms</option><option value="180">180 ms</option></select></label>
+      <label>Correct <select id="strength"><option value="0.25">25% of error</option><option value="0.5" selected>50% of error</option><option value="0.75">75% of error</option><option value="1">100% of error</option></select></label>
+    </div>
+    <div id="findings"></div>
+    <p id="nothing" hidden>No usable samples in this selection. Pick a pull below, or switch the data source.</p>
+    <section class="card" id="pullCard"><h2>Measured vs. target</h2><div id="legend"></div><div id="pullChart"></div></section>
+    <section class="card" id="cellCard">
+      <h2>Fuel error along the MAF curve</h2>
+      <p class="note">Above zero is lean and needs fuel. Below zero is rich.</p>
+      <div id="cellChart"></div>
+      <div class="row"><h3>Suggested MAF multipliers</h3><button id="copy">Copy multipliers</button></div>
+      <p class="note">Multiply the airflow value at each voltage, smooth the curve, then log again. Changes are capped at 10%. Changing the MAF curve also changes calculated load, which can move timing and target AFR.</p>
+      <div class="scroll"><table><thead><tr><th>MAF V</th><th>Samples</th><th>Target</th><th>Measured</th><th>Error</th><th>Spread</th><th>Multiplier</th></tr></thead><tbody id="cells"></tbody></table></div>
+    </section>
+    <section class="card">
+      <h2>Pulls found</h2>
+      <p id="noPulls" hidden>No full-throttle pulls found. A pull needs at least 0.7 seconds at full throttle and a 1,000 RPM gain.</p>
+      <div class="scroll"><table><thead><tr><th>Use</th><th class="left">Pull</th><th>RPM</th><th>Length</th><th>Average error</th></tr></thead><tbody id="pulls"></tbody></table></div>
+    </section>
+  </div>
+</main>
+<div id="tip" hidden></div>
+<script type="module" src="src/app.js"></script>
+</body>
+</html>

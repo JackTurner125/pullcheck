@@ -1,0 +1,12 @@
+{
+  "name": "pullcheck",
+  "version": "0.1.0",
+  "description": "See how far measured AFR is from target across a WOT pull, from UpRev CSV logs.",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "python3 -m http.server 8350 --bind 127.0.0.1",
+    "test": "node --test test/"
+  },
+  "engines": { "node": ">=18" }
+}
