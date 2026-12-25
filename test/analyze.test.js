@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseLog, findPulls, cruiseSamples, byMafCell, bankSplit, longestLeanRun } from '../src/analyze.js';
+import { parseLog, findPulls, cruiseData, byMafCell, byMap, forBank, shareWithin, MAPS, bankSplit, longestLeanRun } from '../src/analyze.js';
 
 const HEAD = 'Time,ENGINE RPM (rpm),MAS A/F -B1 (V),TARGET AFR,AFR WB-B1,AFR WB-B2,A/F CORR-B1 (%),A/F CORR-B2 (%),LT Fuel Trim B1 (%),LT Fuel Trim B2 (%),Open/Closed Loop Decider,ACCEL PED POS 1 (V-Accel)';
 const csv = rows => [HEAD, ...rows.map(r => r.join(','))].join('\n');
@@ -56,11 +56,11 @@ test('part throttle is not a pull', () => {
 
 test('cruise error includes the trims that hide it', () => {
   const log = parseLog(csv(pull(r => { r[1] = 2500; r[2] = 2; r[3] = r[4] = r[5] = 14.7; r[6] = r[7] = 105; r[8] = r[9] = 102; r[10] = 3; r[11] = 1.2; return r; })));
-  near(byMafCell(cruiseSamples(log)).overall, 1.05 * 1.02);
+  near(byMafCell(cruiseData(log).samples).overall, 1.05 * 1.02);
 });
 
 test('cruise ignores throttle changes and readings after a decel fuel cut', () => {
-  const cruise = edit => cruiseSamples(parseLog(csv(pull((r, i) => { r[1] = 2500; r[2] = 2; r[3] = r[4] = r[5] = 14.7; r[10] = 3; r[11] = 1.2; return edit(r, i); }))));
+  const cruise = edit => cruiseData(parseLog(csv(pull((r, i) => { r[1] = 2500; r[2] = 2; r[3] = r[4] = r[5] = 14.7; r[10] = 3; r[11] = 1.2; return edit(r, i); })))).samples;
   assert.ok(cruise((r, i) => { if (i === 10) r[3] = 30; return r; }).every(s => s.t < 600 || s.t >= 2100));
   assert.equal(cruise((r, i) => { r[2] = i % 2 ? 2 : 2.4; return r; }).length, 0);
 });
@@ -83,4 +83,38 @@ test('bank split, rich limit, and lean runs are reported', () => {
   assert.ok(bankSplit(p.samples) > 0.15);
   assert.ok(p.samples.every(s => s.clipped));
   assert.equal(longestLeanRun([1.1, 1.1, 1, 1.1].map(factor => ({ factor }))), 2);
+});
+
+const steady = edit => pull((r, i) => { r[1] = 2500; r[2] = 2; r[3] = r[4] = r[5] = 14.7; r[10] = 3; r[11] = 1.2; return edit(r, i); });
+
+test('coasting is left out, and idle is kept apart from cruise', () => {
+  const coast = cruiseData(parseLog(csv(steady(r => { r[11] = 0.74; return r; }))));
+  assert.equal(coast.samples.length, 0); assert.equal(coast.skipped.coasting, 50);
+  const idle = cruiseData(parseLog(csv(steady(r => { r[1] = 900; r[11] = 0.74; return r; })))).samples;
+  assert.ok(idle.length && idle.every(s => s.idle));
+  assert.ok(cruiseData(parseLog(csv(steady(r => r)))).samples.every(s => !s.idle));
+});
+
+test('trims at the 25% limit are marked', () => {
+  const d = cruiseData(parseLog(csv(steady(r => { r[6] = 125; return r; }))));
+  assert.ok(d.samples.length && d.samples.every(s => s.atLimit));
+});
+
+test('one bank can be used on its own', () => {
+  const s = cruiseData(parseLog(csv(steady(r => { r[6] = 110; r[7] = 98; return r; })))).samples;
+  near(forBank(s, 1)[0].factor, 1.1); near(forBank(s, 2)[0].factor, 0.98); near(forBank(s, 0)[0].factor, 1.04);
+  assert.equal(shareWithin(forBank(s, 1)), 0); assert.equal(shareWithin(forBank(s, 2)), 1);
+});
+
+test('the map puts samples in the nearest table cell and stays inside the table', () => {
+  const s = (rpm, flow) => ({ rpm, flow, load: null, factor: 1.04 });
+  const cells = byMap([s(2550, 19), s(2650, 18), s(7100, 104)], MAPS.flow, { minSamples: 1 });
+  assert.deepEqual(cells.map(c => [c.rpm, c.x, c.n]), [[2400, 18.75, 1], [2800, 18.75, 1], [6400, 100, 1]]);
+  near(cells[0].multiplier, 1.02);
+  assert.equal(byMap([s(2500, 20)], MAPS.load).length, 0);
+});
+
+test('loop state is inferred from the trims when it was not logged', () => {
+  const run = corr => cruiseData(parseLog(csv(steady(r => { r[6] = corr; r[10] = ''; return r; })))).samples.length;
+  assert.ok(run(103) > 0); assert.equal(run(100), 0);
 });

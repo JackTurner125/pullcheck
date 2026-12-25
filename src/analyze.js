@@ -10,7 +10,9 @@ export const DEFAULTS = {
   maxGapMs: 300,     // a longer gap means logging was paused
   minPullMs: 700,    // second gear goes by quickly
   minRpmGain: 1000,
-  cruiseCutMs: 1500, // longer wait in cruise: airflow is low, so exhaust clears slowly
+  cruiseLagMs: 120,   // exhaust takes longer to reach the sensor at low airflow
+  cruiseWaitMs: 1500, // wait after a fuel cut or coasting
+  cruiseMinSamples: 15, // about one second
   cellVolts: 0.08,   // 64 cells across 5.12 V
   minSamples: 3,     // per MAF cell, before suggesting a change
   maxSpread: 0.1,    // cells that scatter more than this get no suggestion
@@ -25,6 +27,7 @@ const COLUMNS = {
   lt1: 'LT Fuel Trim B1 (%)', lt2: 'LT Fuel Trim B2 (%)',
   loop: 'Open/Closed Loop Decider', pedal: 'ACCEL PED POS 1 (V-Accel)',
   throttle: 'THROTTLE SENSOR 1-B1 (V)', duty: 'INJ DUTY (%)', timing: 'IGN TIMING (BTDC)',
+  load: 'B-FUEL SCHDL (ms)', flow: 'Fuel Compensation X Trace (%)',
   coolant: 'COOLANT TEMP', knock: 'KNOCK STRENGTH', knockCount: 'Knock Count',
 };
 const REQUIRED = ['t', 'rpm', 'maf', 'target', 'wb1'];
@@ -101,7 +104,7 @@ function measure(rows, i, opt) {
   if (!fs.length) return null;
   const ws = [f1 !== null && wb1, f2 !== null && wb2].filter(x => x !== false);
   return {
-    t: r.t, rpm: r.rpm, maf: r.maf, gs: r.gs, target: r.target, timing: r.timing,
+    t: r.t, rpm: r.rpm, maf: r.maf, gs: r.gs, load: r.load, flow: r.flow, target: r.target, timing: r.timing,
     measured: mean(ws), factor: mean(fs), f1, f2,
     clipped: ws.some(w => w <= WB_FLOOR),
   };
@@ -169,25 +172,99 @@ function buildPull(log, start, end, lastCut, opt) {
   };
 }
 
-/** Warm, steady, closed-loop samples: these calibrate the lower part of the MAF curve. */
-export function cruiseSamples(log, options = {}) {
-  const opt = { ...DEFAULTS, ...options };
+const PEDAL_CLOSED = 0.8;
+const IDLE_RPM = 1400;
+const trimMoving = r => [r.corr1, r.corr2].some(c => c !== null && c !== 100);
+
+/** Loop state per row. Logs without that channel count as closed loop while the trims are moving. */
+function closedLoopRows(rows) {
+  let lastMove = -Infinity;
+  return rows.map(r => {
+    if (trimMoving(r)) lastMove = r.t;
+    return r.loop === null ? r.t - lastMove <= 300 : r.loop === 1 || r.loop === 3;
+  });
+}
+
+/** Foot off the pedal above idle speed. The mixture goes very lean here whatever the MAF curve says. */
+function isCoasting(r) {
+  if (r.rpm <= IDLE_RPM) return false;
+  if (r.pedal !== null) return r.pedal < PEDAL_CLOSED;
+  return r.load !== null && r.load < 1.7;
+}
+
+/**
+ * Warm, steady, closed-loop samples, plus a count of why the other rows were left out.
+ * Each sample is marked idle or cruise.
+ */
+export function cruiseData(log, options = {}) {
+  const opt = { ...DEFAULTS, ...options, lagMs: options.cruiseLagMs ?? DEFAULTS.cruiseLagMs };
   const { rows } = log;
-  const out = [];
-  let lastCut = -Infinity;
-  for (let i = 0; i < rows.length; i++) {
-    const r = rows[i];
-    if (isCut(r)) lastCut = r.t;
-    if (i < 5 || r.t - lastCut < opt.cruiseCutMs) continue;
-    const recent = rows.slice(i - 5, i + 1), volts = recent.map(x => x.maf);
-    if (recent.some(x => x.loop !== 1 && x.loop !== 3)) continue;
-    if (r.t - recent[0].t > 5 * opt.maxGapMs || Math.max(...volts) - Math.min(...volts) > 0.15) continue;
-    if (r.rpm < 500 || Math.abs(r.target - 1) > 0.02) continue;
-    if (r.coolant !== null && r.coolant < 160) continue;
-    const m = measure(rows, i, opt);
-    if (m) out.push(m);
+  const samples = [], closed = closedLoopRows(rows);
+  const skipped = { openLoop: 0, coasting: 0, cold: 0, unsteady: 0 };
+  let lastUpset = -Infinity;
+  rows.forEach((r, i) => {
+    const coasting = isCoasting(r);
+    if (isCut(r) || coasting) lastUpset = r.t;
+    if (coasting) { skipped.coasting++; return; }
+    if (!closed[i]) { skipped.openLoop++; return; }
+    if (r.coolant !== null && r.coolant < 160) { skipped.cold++; return; }
+    const recent = rows.slice(Math.max(0, i - 5), i + 1), volts = recent.map(x => x.maf);
+    const steady = recent.length === 6 && recent.every((_, k) => closed[i - k])
+      && r.t - lastUpset >= opt.cruiseWaitMs && r.t - recent[0].t <= 5 * opt.maxGapMs
+      && Math.max(...volts) - Math.min(...volts) <= 0.15
+      && r.rpm >= 500 && Math.abs(r.target - 1) <= 0.02;
+    const m = steady ? measure(rows, i, opt) : null;
+    if (!m) { skipped.unsteady++; return; }
+    const atLimit = [r.corr1, r.corr2].some(c => c !== null && Math.abs(c - 100) >= 24.5);
+    const footOff = r.pedal !== null ? r.pedal < PEDAL_CLOSED : r.rpm < 1100;
+    samples.push({ ...m, atLimit, idle: r.rpm <= IDLE_RPM && footOff });
+  });
+  return { samples, skipped, total: rows.length };
+}
+
+/** Use one bank's fuel error in place of the average. */
+export function forBank(samples, bank) {
+  if (bank !== 1 && bank !== 2) return samples;
+  const key = bank === 1 ? 'f1' : 'f2';
+  return samples.filter(s => s[key] !== null).map(s => ({ ...s, factor: s[key] }));
+}
+
+/** Share of samples whose fuel error is inside the limit: one number to improve between logs. */
+export function shareWithin(samples, limit = 0.05) {
+  return samples.length ? samples.filter(s => Math.abs(s.factor - 1) <= limit).length / samples.length : null;
+}
+
+function cellStats(list, opt) {
+  const fs = list.map(s => s.factor), factor = mean(fs);
+  const sd = Math.sqrt(mean(fs.map(f => (f - factor) ** 2)));
+  const enough = list.length >= opt.minSamples && sd <= opt.maxSpread;
+  const change = 1 + (factor - 1) * opt.strength;
+  const multiplier = enough ? Math.min(1 + opt.maxChange, Math.max(1 - opt.maxChange, change)) : null;
+  return { n: list.length, factor, sd, enough, multiplier };
+}
+
+/** Table layouts for the cruise map. Flow ratio matches UpRev's 16 x 16 fuel compensation table. */
+export const MAPS = {
+  load: { key: 'load', step: 0.5, rpmStep: 400 },
+  flow: { key: 'flow', step: 6.25, rpmStep: 400, cols: 16, rows: 16 },
+};
+
+/** Fuel error on an RPM grid. Each sample goes to its nearest table cell. */
+export function byMap(samples, layout, options = {}) {
+  const opt = { ...DEFAULTS, ...options };
+  const groups = new Map();
+  for (const s of samples) {
+    const v = s[layout.key];
+    if (v === null || v === undefined) continue;
+    const fit = (x, step, max) => Math.min(max ?? Infinity, Math.max(1, Math.round(x / step)));
+    const id = `${fit(s.rpm, layout.rpmStep, layout.rows)},${fit(v, layout.step, layout.cols)}`;
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id).push(s);
   }
-  return out;
+  return [...groups].map(([id, list]) => {
+    const [row, col] = id.split(',').map(Number);
+    return { row, col, rpm: row * layout.rpmStep, x: col * layout.step, ...cellStats(list, opt) };
+  });
 }
 
 /** Group samples by MAF cell, then split the error into an overall part and a curve-shape part. */
@@ -199,18 +276,11 @@ export function byMafCell(samples, options = {}) {
     if (!groups.has(k)) groups.set(k, []);
     groups.get(k).push(s);
   }
-  const limit = x => Math.min(1 + opt.maxChange, Math.max(1 - opt.maxChange, x));
-  const cells = [...groups].sort((a, b) => a[0] - b[0]).map(([k, list]) => {
-    const fs = list.map(s => s.factor), factor = mean(fs);
-    const sd = Math.sqrt(mean(fs.map(f => (f - factor) ** 2)));
-    const enough = list.length >= opt.minSamples && sd <= opt.maxSpread;
-    return {
-      volts: k * opt.cellVolts, n: list.length, factor, enough, sd,
-      target: mean(list.map(s => s.target)), measured: mean(list.map(s => s.measured)),
-      clipped: list.filter(s => s.clipped).length / list.length,
-      multiplier: enough ? limit(1 + (factor - 1) * opt.strength) : null,
-    };
-  });
+  const cells = [...groups].sort((a, b) => a[0] - b[0]).map(([k, list]) => ({
+    volts: k * opt.cellVolts, ...cellStats(list, opt),
+    target: mean(list.map(s => s.target)), measured: mean(list.map(s => s.measured)),
+    clipped: list.filter(s => s.clipped).length / list.length,
+  }));
   const good = cells.filter(c => c.enough);
   if (!good.length) return { cells, overall: null, shape: null };
   // Each cell counts once, so time spent at high airflow does not dominate.

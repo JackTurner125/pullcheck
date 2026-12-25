@@ -122,3 +122,36 @@ export function drawCells(host, cells, pct) {
   }
   f.svg.append(el('line', { x1: f.m.l, x2: f.W - f.m.r, y1: zero, y2: zero, class: 'zero' }));
 }
+
+/** RPM by load grid. Color shows direction and size; the number is always printed. */
+export function drawMap(host, cells, { pct, xLabel, xFmt }) {
+  const rows = cells.map(c => c.row), cols = cells.map(c => c.col);
+  const range = a => Array.from({ length: Math.max(...a) - Math.min(...a) + 1 }, (_, i) => Math.min(...a) + i);
+  const at = new Map(cells.map(c => [`${c.row},${c.col}`, c]));
+  const rpmStep = cells[0].rpm / cells[0].row, xStep = cells[0].x / cells[0].col;
+  const table = document.createElement('table'), head = table.createTHead().insertRow(), body = table.createTBody();
+  const th = (row, text, scope) => { const n = document.createElement('th'); n.textContent = text; n.scope = scope; row.append(n); };
+  th(head, 'RPM', 'col');
+  for (const c of range(cols)) th(head, xFmt(c * xStep), 'col');
+  for (const r of range(rows)) {
+    const tr = body.insertRow();
+    th(tr, (r * rpmStep).toLocaleString(), 'row');
+    for (const k of range(cols)) {
+      const td = tr.insertCell(), c = at.get(`${r},${k}`);
+      if (!c) continue;
+      const err = c.factor - 1;
+      td.textContent = pct(err, 0);
+      if (c.enough) {
+        const share = Math.min(60, Math.abs(err) / 0.15 * 60);
+        td.style.background = `color-mix(in oklab, var(${err > 0 ? '--lean' : '--rich'}) ${share.toFixed(0)}%, var(--neutral))`;
+      } else td.className = 'thin';
+      td.addEventListener('pointermove', e => showTip(e, `${(r * rpmStep).toLocaleString()} RPM, ${xFmt(k * xStep)} ${xLabel}`, [
+        { value: pct(err), label: err > 0 ? 'lean of target' : 'rich of target' },
+        { value: `±${(c.sd * 100).toFixed(1)}%`, label: 'spread (1 SD)' },
+        { value: String(c.n), label: 'samples' },
+        { value: c.multiplier ? `× ${c.multiplier.toFixed(3)}` : '–', label: 'suggested' }]));
+      td.addEventListener('pointerleave', hideTip);
+    }
+  }
+  host.replaceChildren(table);
+}
